@@ -7,7 +7,7 @@ use gpui::{
     ParentElement, Render, Role, SharedString, Styled, Subscription, WeakEntity, Window,
 };
 use settings::{SettingsContent, update_settings_file};
-use std::sync::Arc;
+use std::{rc::Rc, sync::Arc};
 use theme::CLIENT_SIDE_DECORATION_ROUNDING;
 use ui::{ContextMenu, Divider, IconPosition, Indicator, Tooltip, prelude::*, right_click_menu};
 
@@ -56,6 +56,11 @@ pub trait StatusItemView: Render {
     /// that the status bar can show a "Hide Button" entry in its
     /// right-click menu.
     fn hide_setting(&self, cx: &App) -> Option<HideStatusItem>;
+
+    /// Adds item-specific entries to the right-click menu shown for this item.
+    fn context_menu(&self, menu: ContextMenu, _window: &mut Window, _cx: &mut App) -> ContextMenu {
+        menu
+    }
 }
 
 trait StatusItemViewHandle: Send {
@@ -67,6 +72,8 @@ trait StatusItemViewHandle: Send {
         cx: &mut App,
     );
     fn hide_setting(&self, cx: &App) -> Option<HideStatusItem>;
+    fn context_menu_builder(&self)
+    -> Rc<dyn Fn(ContextMenu, &mut Window, &mut App) -> ContextMenu>;
 }
 
 #[derive(Default)]
@@ -295,6 +302,7 @@ fn render_hideable_item(
     cx: &App,
 ) -> impl IntoElement {
     let view = item.to_any();
+    let extend_context_menu = item.context_menu_builder();
     let Some(hide) = item.hide_setting(cx) else {
         return view.into_any_element();
     };
@@ -304,8 +312,9 @@ fn render_hideable_item(
         .trigger(move |_is_active, _window, _cx| view)
         .menu(move |window, cx| {
             let hide = hide.clone();
-            ContextMenu::build(window, cx, move |menu, _window, _cx| {
-                add_hide_button_entry(menu, hide)
+            let extend_context_menu = extend_context_menu.clone();
+            ContextMenu::build(window, cx, move |menu, window, cx| {
+                add_hide_button_entry(extend_context_menu(menu, window, cx), hide)
             })
         })
         .into_any_element()
@@ -444,6 +453,14 @@ impl<T: StatusItemView> StatusItemViewHandle for Entity<T> {
 
     fn hide_setting(&self, cx: &App) -> Option<HideStatusItem> {
         self.read(cx).hide_setting(cx)
+    }
+
+    fn context_menu_builder(&self)
+    -> Rc<dyn Fn(ContextMenu, &mut Window, &mut App) -> ContextMenu> {
+        let this = self.clone();
+        Rc::new(move |menu, window, cx| {
+            this.update(cx, |this, cx| this.context_menu(menu, window, cx))
+        })
     }
 }
 

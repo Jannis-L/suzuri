@@ -22,10 +22,7 @@ use gpui::{
 use project::project_settings::{NixEnvironmentSettings, ProjectSettings};
 use serde::Deserialize;
 use settings::Settings as _;
-use ui::{
-    Button, ContextMenu, Icon, IconName, IconSize, Label, LabelSize, Tooltip, prelude::*,
-    right_click_menu,
-};
+use ui::{Button, ContextMenu, Icon, IconName, IconSize, Label, LabelSize, Tooltip, prelude::*};
 use util::command::new_command;
 use workspace::{
     HideStatusItem, Item, SplitDirection, StatusItemView, Workspace,
@@ -561,41 +558,21 @@ impl Render for NixEnvironmentStatus {
             ),
         };
 
-        let button = Button::new("nix-environment-status", "Nix")
-            .label_size(LabelSize::Small)
-            .start_icon(Icon::new(icon).size(IconSize::Small))
-            .loading(loading)
-            .tooltip(Tooltip::text(tooltip))
-            .on_click(cx.listener(move |this, _, window, cx| {
-                if opens_logs {
-                    window.dispatch_action(Box::new(OpenNixEnvironmentLogs), cx);
-                } else {
-                    this.dispatch_reload(window, cx);
-                }
-            }));
-
-        right_click_menu("nix-environment-status-menu")
-            .trigger(move |_is_active, _window, _cx| button)
-            .menu(move |window, cx| {
-                let loading = matches!(
-                    store.read_with(cx, |store, _| store.state(&root)),
-                    NixEnvironmentState::Loading
-                );
-                ContextMenu::build(window, cx, move |menu, _window, _cx| {
-                    let menu = if loading {
-                        menu.entry("Cancel reload", None, |window, cx| {
-                            window.dispatch_action(Box::new(CancelNixEnvironmentReload), cx);
-                        })
-                    } else {
-                        menu.entry("Reload Nix", None, |window, cx| {
-                            window.dispatch_action(Box::new(ReloadNixEnvironment), cx);
-                        })
-                    };
-                    menu.entry("Show logs", None, |window, cx| {
-                        window.dispatch_action(Box::new(OpenNixEnvironmentLogs), cx);
-                    })
-                })
-            })
+        div()
+            .child(
+                Button::new("nix-environment-status", "Nix")
+                    .label_size(LabelSize::Small)
+                    .start_icon(Icon::new(icon).size(IconSize::Small))
+                    .loading(loading)
+                    .tooltip(Tooltip::text(tooltip))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        if opens_logs {
+                            window.dispatch_action(Box::new(OpenNixEnvironmentLogs), cx);
+                        } else {
+                            this.dispatch_reload(window, cx);
+                        }
+                    })),
+            )
             .into_any_element()
     }
 }
@@ -620,6 +597,29 @@ impl StatusItemView for NixEnvironmentStatus {
                 .get_or_insert_default()
                 .show_status_item = Some(false);
         }))
+    }
+
+    fn context_menu(&self, menu: ContextMenu, _window: &mut Window, cx: &mut App) -> ContextMenu {
+        let Some(root) = self.root(cx) else {
+            return menu;
+        };
+        let Some(store) = NixEnvironmentStore::try_global(cx) else {
+            return menu;
+        };
+        let loading = matches!(store.read(cx).state(&root), NixEnvironmentState::Loading);
+        let menu = if loading {
+            menu.entry("Cancel reload", None, |window, cx| {
+                window.dispatch_action(Box::new(CancelNixEnvironmentReload), cx);
+            })
+        } else {
+            menu.entry("Reload Nix", None, |window, cx| {
+                window.dispatch_action(Box::new(ReloadNixEnvironment), cx);
+            })
+        };
+        menu.entry("Show logs", None, |window, cx| {
+            window.dispatch_action(Box::new(OpenNixEnvironmentLogs), cx);
+        })
+        .separator()
     }
 }
 
