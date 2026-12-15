@@ -177,6 +177,7 @@ migrator.workspace = true
 mimalloc = { version = "0.1", optional = true }
 miniprofiler_ui.workspace = true
 notifications.workspace = true
+nix_environment.workspace = true
 onboarding.workspace = true
 outline.workspace = true
 outline_panel.workspace = true

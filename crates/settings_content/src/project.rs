@@ -78,6 +78,9 @@ pub struct ProjectSettingsContent {
     /// Configuration for how direnv configuration should be loaded
     pub load_direnv: Option<DirenvSettings>,
 
+    /// Configuration for Nix development environments.
+    pub nix_environment: Option<NixEnvironmentSettingsContent>,
+
     /// The list of custom Git hosting providers.
     pub git_hosting_providers: Option<ExtendingVec<GitHostingProviderConfig>>,
 
@@ -90,10 +93,45 @@ pub struct ProjectSettingsContent {
 crate::fallible_options::flattened_deserialize!(ProjectSettingsContent {
     sections: { all_languages, worktree },
     options: {
-        terminal, context_server_timeout, load_direnv, git_hosting_providers, disable_ai,
+        terminal, context_server_timeout, load_direnv, nix_environment, git_hosting_providers, disable_ai,
     },
     defaults: { lsp, dap, context_servers },
 });
+
+#[with_fallible_options]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema, MergeFrom)]
+pub struct NixEnvironmentSettingsContent {
+    /// Whether to enable Nix development environment management.
+    ///
+    /// Default: true
+    pub enabled: Option<bool>,
+
+    /// Whether to automatically load the Nix environment when opening a workspace.
+    ///
+    /// Default: true
+    pub auto_activate: Option<bool>,
+
+    /// Whether to show the Nix environment button in the status bar.
+    ///
+    /// Default: true
+    pub show_status_item: Option<bool>,
+
+    /// Path to the flake, relative to the workspace root.
+    ///
+    /// When unset, `flake.nix` in the workspace root is used.
+    pub flake_path: Option<String>,
+
+    /// Custom command used to load the environment.
+    ///
+    /// The command must print NUL-separated `KEY=VALUE` entries to stdout.
+    /// When unset, Zed runs `nix print-dev-env --json`.
+    pub command: Option<String>,
+
+    /// Extra arguments passed to the Nix command.
+    ///
+    /// Default: []
+    pub extra_args: Option<Vec<String>>,
+}
 
 /// When to scan content of linked directories.
 #[derive(

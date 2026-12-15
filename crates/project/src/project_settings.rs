@@ -77,8 +77,21 @@ pub struct ProjectSettings {
     /// Configuration for how direnv configuration should be loaded
     pub load_direnv: DirenvSettings,
 
+    /// Configuration for Nix development environments.
+    pub nix_environment: NixEnvironmentSettings,
+
     /// Configuration for session-related features
     pub session: SessionSettings,
+}
+
+#[derive(Debug, Clone)]
+pub struct NixEnvironmentSettings {
+    pub enabled: bool,
+    pub auto_activate: bool,
+    pub show_status_item: bool,
+    pub flake_path: Option<String>,
+    pub command: Option<String>,
+    pub extra_args: Vec<String>,
 }
 
 #[derive(Copy, Clone, Debug)]
@@ -889,6 +902,17 @@ impl Settings for ProjectSettings {
             git: git_settings,
             node: content.node.clone().unwrap().into(),
             load_direnv: project.load_direnv.clone().unwrap(),
+            nix_environment: {
+                let nix = project.nix_environment.clone().unwrap_or_default();
+                NixEnvironmentSettings {
+                    enabled: nix.enabled.unwrap_or(true),
+                    auto_activate: nix.auto_activate.unwrap_or(true),
+                    show_status_item: nix.show_status_item.unwrap_or(true),
+                    flake_path: nix.flake_path,
+                    command: nix.command,
+                    extra_args: nix.extra_args.unwrap_or_default(),
+                }
+            },
             session: SessionSettings {
                 restore_unsaved_buffers: content.session.unwrap().restore_unsaved_buffers.unwrap(),
                 trust_all_worktrees: content.session.unwrap().trust_all_worktrees.unwrap(),

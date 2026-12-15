@@ -2592,6 +2592,91 @@ impl Workspace {
         })
     }
 
+    pub fn reload_with_environment(
+        &mut self,
+        env: Option<HashMap<String, String>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Task<anyhow::Result<()>> {
+        if !self.project.read(cx).is_local() {
+            return Task::ready(Err(anyhow!(
+                "Cannot reload a remote workspace with a local environment"
+            )));
+        }
+
+        let this = cx.entity();
+        let app_state = self.app_state.clone();
+        cx.spawn_in(window, async move |workspace, cx| {
+            let multi_workspace = workspace
+                .read_with(cx, |workspace, _| workspace.multi_workspace().cloned())
+                .ok()
+                .flatten();
+
+            if let Some(multi_workspace) = multi_workspace.as_ref() {
+                let still_retained = multi_workspace
+                    .read_with(cx, |multi_workspace, _| {
+                        multi_workspace.is_workspace_retained(&this)
+                    })
+                    .unwrap_or(false);
+                if !still_retained {
+                    return anyhow::Ok(());
+                }
+            }
+
+            let should_reload = workspace
+                .update_in(cx, |workspace, window, cx| {
+                    workspace.prepare_to_close(CloseIntent::ReplaceWindow, window, cx)
+                })?
+                .await?;
+            if !should_reload {
+                return anyhow::Ok(());
+            }
+
+            let (paths, window_handle, serialize_task) =
+                workspace.update_in(cx, |workspace, window, cx| {
+                    (
+                        workspace
+                            .root_paths(cx)
+                            .into_iter()
+                            .map(|path| path.to_path_buf())
+                            .collect::<Vec<_>>(),
+                        window.window_handle().downcast::<MultiWorkspace>(),
+                        workspace.serialize_workspace_internal(window, cx),
+                    )
+                })?;
+            serialize_task.await;
+
+            cx.update(|_, cx| {
+                Workspace::new_local(
+                    paths,
+                    app_state.clone(),
+                    window_handle,
+                    env.clone(),
+                    None,
+                    OpenMode::Activate,
+                    cx,
+                )
+            })?
+            .await?;
+
+            if let Some(multi_workspace) = multi_workspace {
+                let old_workspace = this.clone();
+                multi_workspace
+                    .update_in(cx, |multi_workspace, window, cx| {
+                        multi_workspace.remove(
+                            [old_workspace],
+                            RemovalIntent::KeepProject,
+                            window,
+                            cx,
+                        )
+                    })?
+                    .await?;
+            }
+
+            anyhow::Ok(())
+        })
+    }
+
     pub fn project_group_key(&self, cx: &App) -> ProjectGroupKey {
         self.project.read(cx).project_group_key(cx)
     }
