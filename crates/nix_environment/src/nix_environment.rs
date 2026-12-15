@@ -8,7 +8,12 @@ use anyhow::{Context as _, anyhow, bail};
 use collections::HashMap;
 use editor::{Editor, EditorEvent, actions::MoveToEnd};
 use fs::Fs;
-use futures::{FutureExt as _, future::Shared};
+use futures::{
+    FutureExt as _,
+    channel::oneshot,
+    future::{Either, Shared, select},
+    pin_mut,
+};
 use gpui::{
     App, AppContext as _, Context, Empty, Entity, EventEmitter, FocusHandle, Focusable, Global,
     IntoElement, ParentElement, Render, SharedString, Styled, Subscription, Task, WeakEntity,
@@ -17,7 +22,10 @@ use gpui::{
 use project::project_settings::{NixEnvironmentSettings, ProjectSettings};
 use serde::Deserialize;
 use settings::Settings as _;
-use ui::{Button, Icon, IconName, IconSize, Label, LabelSize, Tooltip, prelude::*};
+use ui::{
+    Button, ContextMenu, Icon, IconName, IconSize, Label, LabelSize, Tooltip, prelude::*,
+    right_click_menu,
+};
 use util::command::new_command;
 use workspace::{
     HideStatusItem, Item, SplitDirection, StatusItemView, Workspace,
@@ -30,6 +38,8 @@ actions!(
     [
         /// Reloads the Nix development environment for the current workspace.
         ReloadNixEnvironment,
+        /// Cancels an in-progress Nix development environment reload.
+        CancelNixEnvironmentReload,
         /// Opens the Nix development environment build logs.
         OpenNixEnvironmentLogs,
         /// Deactivates the Nix development environment for the current workspace.
@@ -90,12 +100,25 @@ impl LogBuffer {
     }
 }
 
+#[derive(Clone)]
+pub enum NixEnvironmentLoadResult {
+    Loaded(HashMap<String, String>),
+    Failed,
+    Cancelled,
+}
+
+struct NixEnvironmentLoadTask {
+    task: Shared<Task<NixEnvironmentLoadResult>>,
+    _cancel: oneshot::Sender<()>,
+    previous_state: NixEnvironmentState,
+}
+
 #[derive(Default)]
 pub struct NixEnvironmentStore {
     states: HashMap<PathBuf, NixEnvironmentState>,
     logs: HashMap<PathBuf, LogBuffer>,
     generations: HashMap<PathBuf, usize>,
-    tasks: HashMap<PathBuf, Shared<Task<Option<HashMap<String, String>>>>>,
+    tasks: HashMap<PathBuf, NixEnvironmentLoadTask>,
 }
 
 impl NixEnvironmentStore {
@@ -120,9 +143,9 @@ impl NixEnvironmentStore {
         &mut self,
         root: PathBuf,
         cx: &mut Context<Self>,
-    ) -> Shared<Task<Option<HashMap<String, String>>>> {
+    ) -> Shared<Task<NixEnvironmentLoadResult>> {
         if let Some(task) = self.tasks.get(&root) {
-            return task.clone();
+            return task.task.clone();
         }
 
         let settings = ProjectSettings::get_global(cx).nix_environment.clone();
@@ -131,26 +154,40 @@ impl NixEnvironmentStore {
         *generation += 1;
         let generation = *generation;
 
+        let previous_state = self.state(&root);
         self.states
             .insert(root.clone(), NixEnvironmentState::Loading);
         self.logs.insert(root.clone(), LogBuffer::default());
         cx.emit(NixEnvironmentEvent::StateChanged { root: root.clone() });
         cx.emit(NixEnvironmentEvent::LogsChanged { root: root.clone() });
 
+        let (cancel_sender, cancel_receiver) = oneshot::channel::<()>();
+
         let task = cx
             .spawn({
                 let root = root.clone();
                 async move |this, cx| {
-                    let result = cx
-                        .background_spawn(load_environment(root.clone(), settings, fs))
-                        .await;
+                    let result = {
+                        let load =
+                            cx.background_spawn(load_environment(root.clone(), settings, fs));
+                        pin_mut!(load);
+                        pin_mut!(cancel_receiver);
+                        match select(load, cancel_receiver).await {
+                            Either::Left((result, _)) => Some(result),
+                            Either::Right(_) => None,
+                        }
+                    };
 
                     this.update(cx, |this, cx| {
                         if this.generations.get(&root).copied() != Some(generation) {
-                            return None;
+                            return NixEnvironmentLoadResult::Cancelled;
                         }
 
-                        let env = match result {
+                        let Some(result) = result else {
+                            return NixEnvironmentLoadResult::Cancelled;
+                        };
+
+                        let outcome = match result {
                             Ok(outcome) => {
                                 let log = this.logs.entry(root.clone()).or_default();
                                 log.push(&outcome.log);
@@ -158,7 +195,7 @@ impl NixEnvironmentStore {
                                     root.clone(),
                                     NixEnvironmentState::Ready(outcome.env.clone()),
                                 );
-                                Some(outcome.env)
+                                NixEnvironmentLoadResult::Loaded(outcome.env)
                             }
                             Err(error) => {
                                 let log = this.logs.entry(root.clone()).or_default();
@@ -167,23 +204,41 @@ impl NixEnvironmentStore {
                                     root.clone(),
                                     NixEnvironmentState::Failed(format!("{error:#}")),
                                 );
-                                None
+                                NixEnvironmentLoadResult::Failed
                             }
                         };
 
                         this.tasks.remove(&root);
                         cx.emit(NixEnvironmentEvent::LogsChanged { root: root.clone() });
                         cx.emit(NixEnvironmentEvent::StateChanged { root: root.clone() });
-                        env
+                        outcome
                     })
-                    .ok()
-                    .flatten()
+                    .unwrap_or(NixEnvironmentLoadResult::Cancelled)
                 }
             })
             .shared();
 
-        self.tasks.insert(root, task.clone());
+        self.tasks.insert(
+            root,
+            NixEnvironmentLoadTask {
+                task: task.clone(),
+                _cancel: cancel_sender,
+                previous_state,
+            },
+        );
         task
+    }
+
+    pub fn cancel_load(&mut self, root: PathBuf, cx: &mut Context<Self>) {
+        if !matches!(self.state(&root), NixEnvironmentState::Loading) {
+            return;
+        }
+        let Some(load) = self.tasks.remove(&root) else {
+            return;
+        };
+        self.generations.remove(&root);
+        self.states.insert(root.clone(), load.previous_state);
+        cx.emit(NixEnvironmentEvent::StateChanged { root });
     }
 
     pub fn deactivate(&mut self, root: PathBuf, cx: &mut Context<Self>) {
@@ -330,7 +385,10 @@ async fn run_command(
         .ok_or_else(|| anyhow!("{program} is not installed or was not found on PATH"))?;
     let program_display = program.display().to_string();
     let mut command = new_command(&program);
-    command.args(args).current_dir(current_dir);
+    command
+        .args(args)
+        .current_dir(current_dir)
+        .kill_on_drop(true);
     command
         .output()
         .await
@@ -503,21 +561,41 @@ impl Render for NixEnvironmentStatus {
             ),
         };
 
-        div()
-            .child(
-                Button::new("nix-environment-status", "Nix")
-                    .label_size(LabelSize::Small)
-                    .start_icon(Icon::new(icon).size(IconSize::Small))
-                    .loading(loading)
-                    .tooltip(Tooltip::text(tooltip))
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        if opens_logs {
-                            window.dispatch_action(Box::new(OpenNixEnvironmentLogs), cx);
-                        } else {
-                            this.dispatch_reload(window, cx);
-                        }
-                    })),
-            )
+        let button = Button::new("nix-environment-status", "Nix")
+            .label_size(LabelSize::Small)
+            .start_icon(Icon::new(icon).size(IconSize::Small))
+            .loading(loading)
+            .tooltip(Tooltip::text(tooltip))
+            .on_click(cx.listener(move |this, _, window, cx| {
+                if opens_logs {
+                    window.dispatch_action(Box::new(OpenNixEnvironmentLogs), cx);
+                } else {
+                    this.dispatch_reload(window, cx);
+                }
+            }));
+
+        right_click_menu("nix-environment-status-menu")
+            .trigger(move |_is_active, _window, _cx| button)
+            .menu(move |window, cx| {
+                let loading = matches!(
+                    store.read_with(cx, |store, _| store.state(&root)),
+                    NixEnvironmentState::Loading
+                );
+                ContextMenu::build(window, cx, move |menu, _window, _cx| {
+                    let menu = if loading {
+                        menu.entry("Cancel reload", None, |window, cx| {
+                            window.dispatch_action(Box::new(CancelNixEnvironmentReload), cx);
+                        })
+                    } else {
+                        menu.entry("Reload Nix", None, |window, cx| {
+                            window.dispatch_action(Box::new(ReloadNixEnvironment), cx);
+                        })
+                    };
+                    menu.entry("Show logs", None, |window, cx| {
+                        window.dispatch_action(Box::new(OpenNixEnvironmentLogs), cx);
+                    })
+                })
+            })
             .into_any_element()
     }
 }
@@ -657,6 +735,9 @@ pub fn init(cx: &mut App) {
             .register_action(|workspace, _: &ReloadNixEnvironment, window, cx| {
                 reload_workspace(workspace, window, cx);
             })
+            .register_action(|workspace, _: &CancelNixEnvironmentReload, _window, cx| {
+                cancel_reload_workspace(workspace, cx);
+            })
             .register_action(|workspace, _: &OpenNixEnvironmentLogs, window, cx| {
                 open_logs(workspace, window, cx);
             })
@@ -689,14 +770,14 @@ fn reload_workspace(workspace: &mut Workspace, window: &mut Window, cx: &mut Con
             .update(cx, |store, cx| store.load(root.clone(), cx))
             .await;
         match result {
-            Some(env) => {
+            NixEnvironmentLoadResult::Loaded(env) => {
                 workspace
                     .update_in(cx, |workspace, window, cx| {
                         workspace.reload_with_environment(Some(env), window, cx)
                     })?
                     .await?;
             }
-            None => {
+            NixEnvironmentLoadResult::Failed => {
                 let message = store.read_with(cx, |store, _| match store.state(&root) {
                     NixEnvironmentState::Failed(message) => message,
                     _ => "Nix environment failed to load".to_string(),
@@ -705,10 +786,25 @@ fn reload_workspace(workspace: &mut Workspace, window: &mut Window, cx: &mut Con
                     show_failure_notification(workspace, root.clone(), &message, cx);
                 })?;
             }
+            NixEnvironmentLoadResult::Cancelled => {}
         }
         anyhow::Ok(())
     })
     .detach_and_log_err(cx);
+}
+
+fn cancel_reload_workspace(workspace: &mut Workspace, cx: &mut Context<Workspace>) {
+    let Some(root) = workspace
+        .root_paths(cx)
+        .first()
+        .map(|path| path.to_path_buf())
+    else {
+        return;
+    };
+    let Some(store) = NixEnvironmentStore::try_global(cx) else {
+        return;
+    };
+    store.update(cx, |store, cx| store.cancel_load(root, cx));
 }
 
 fn deactivate_workspace(
@@ -831,18 +927,22 @@ fn auto_activate(workspace: &mut Workspace, window: &mut Window, cx: &mut Contex
             return anyhow::Ok(());
         }
 
-        let env = store
+        let result = store
             .update(cx, |store, cx| store.load(root.clone(), cx))
             .await;
-        let Some(env) = env else {
-            let message = store.read_with(cx, |store, _| match store.state(&root) {
-                NixEnvironmentState::Failed(message) => message,
-                _ => "Nix environment failed to load".to_string(),
-            });
-            workspace.update_in(cx, |workspace, _, cx| {
-                show_failure_notification(workspace, root.clone(), &message, cx);
-            })?;
-            return anyhow::Ok(());
+        let env = match result {
+            NixEnvironmentLoadResult::Loaded(env) => env,
+            NixEnvironmentLoadResult::Failed => {
+                let message = store.read_with(cx, |store, _| match store.state(&root) {
+                    NixEnvironmentState::Failed(message) => message,
+                    _ => "Nix environment failed to load".to_string(),
+                });
+                workspace.update_in(cx, |workspace, _, cx| {
+                    show_failure_notification(workspace, root.clone(), &message, cx);
+                })?;
+                return anyhow::Ok(());
+            }
+            NixEnvironmentLoadResult::Cancelled => return anyhow::Ok(()),
         };
         workspace
             .update_in(cx, |workspace, window, cx| {
