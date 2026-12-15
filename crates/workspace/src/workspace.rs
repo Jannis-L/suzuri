@@ -2613,12 +2613,14 @@ impl Workspace {
                 .flatten();
 
             if let Some(multi_workspace) = multi_workspace.as_ref() {
-                let still_retained = multi_workspace
+                // The active workspace is held even when it is not pinned, for
+                // example when the sidebar is closed.
+                let still_open = multi_workspace
                     .read_with(cx, |multi_workspace, _| {
-                        multi_workspace.is_workspace_retained(&this)
+                        multi_workspace.workspaces().any(|workspace| workspace == &this)
                     })
                     .unwrap_or(false);
-                if !still_retained {
+                if !still_open {
                     return anyhow::Ok(());
                 }
             }
