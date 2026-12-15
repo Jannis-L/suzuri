@@ -2094,6 +2094,26 @@
   // 3. Don't load direnv configuration at all.
   //      "load_direnv": "disabled"
   "load_direnv": "direct",
+  // Configuration for Nix development environments.
+  "nix_environment": {
+    // Whether to enable Nix development environment management.
+    "enabled": true,
+    // Whether to automatically load the Nix environment when opening a workspace.
+    "auto_activate": true,
+    // Whether to show the Nix environment button in the status bar.
+    "show_status_item": true,
+    // Path to the flake, relative to the workspace root.
+    //
+    // When unset, `flake.nix` in the workspace root is used.
+    "flake_path": null,
+    // Custom command used to load the environment.
+    //
+    // The command must print NUL-separated `KEY=VALUE` entries to stdout.
+    // When unset, Zed runs `nix print-dev-env --json`.
+    "command": null,
+    // Extra arguments passed to the Nix command.
+    "extra_args": [],
+  },
   "edit_predictions": {
     // Whether to show the edit prediction button in the status bar.
     "button": true,
